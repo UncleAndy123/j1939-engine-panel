@@ -370,7 +370,10 @@ class RP1210Gateway:
             if 0 <= cid <= 127:                          # 0..127 = client id, else error code
                 break
         else:
-            raise OSError(f"ClientConnect '{tries[0]}' failed: {self._err(cid)}")
+            tried = " | ".join(f"'{t}'" for t in tries)
+            hint = ("  Check the adapter is plugged in and powered from the vehicle, and that this PORT entry "
+                    "matches how it's connected (USB / Bluetooth)." if abs(int(cid)) == 134 else "")
+            raise OSError(f"ClientConnect failed: {self._err(cid)}\nTried: {tried}.{hint}")
         self.cid, self.conn = cid, conn
 
         self._winmm = None
