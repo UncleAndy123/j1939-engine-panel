@@ -3,7 +3,7 @@
 """
 J1939 Engine Panel  -  dark digital dashboard + TSC1 throttle for Cummins engines over J1939.
 Adapters: Copperhill jCOM.J1939.USB (serial) or any RP1210 adapter (Cummins INLINE, etc.).
-Pick port "DEMO" to try it without hardware.
+Pick port "DEMO" to try it without hardware. CAN LOG (on the LOG panel) traces, filters and records frames.
 
 Requires:  pip install pyserial        (Tkinter ships with Python)
 
@@ -13,9 +13,10 @@ unplug the adapter, or key off.
 """
 import json, math, queue, random, sys, threading, time, tkinter as tk, urllib.request, webbrowser
 from array import array
-from tkinter import ttk, messagebox, font as tkfont
+from collections import deque, namedtuple
+from tkinter import ttk, messagebox, filedialog, font as tkfont
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 APP_NAME = "J1939 Engine Panel"
 GITHUB_REPO = "UncleAndy123/j1939-engine-panel"
 
@@ -118,9 +119,12 @@ class GatewayBase:
 
     def tx(self, pgn, da, sa, prio, data):
         self.send(bytes([TXDATA]) + pgn3(pgn) + bytes([da, sa, prio]) + bytes(data))
+        self.q.put(("tx", (pgn, da, sa, prio, bytes(data)), time.time()))          # for the CAN log
 
     def tx_periodic(self, pgn, da, sa, prio, ms, data):
         self.send(bytes([TXDATAP]) + pgn3(pgn) + bytes([da, sa, prio, ms >> 8, ms & 0xFF]) + bytes(data))
+        if ms:      # the gateway repeats it on its own; the CAN log sees the first copy only
+            self.q.put(("tx", (pgn, da, sa, prio, bytes(data)), time.time()))
 
     def request(self, pgn, da, sa):
         self.tx(PGN_REQ, da, sa, 6, [pgn & 0xFF, (pgn >> 8) & 0xFF, (pgn >> 16) & 0xFF])
@@ -318,10 +322,16 @@ class RP1210Gateway:
     RP1210 has no 'periodic transmit' feature, so TSC1 is repeated from a thread here.
     The GUI must call kick() regularly; if it stops for >0.5 s the periodic TSC1 stops,
     so a frozen or crashed UI releases the throttle instead of holding the last speed.
+
+    raw=True connects with the RP1210 'CAN' protocol instead of 'J1939': every frame on the bus,
+    11-bit and 29-bit, goes to the CAN log; 29-bit frames also feed the dashboard. Raw mode is
+    listen-only (no address claim, nothing transmitted). channel picks the CAN channel on
+    multi-channel adapters such as the INLINE 8; None leaves the driver's default.
     """
 
-    def __init__(self, dll_name, device_id, kbps, q):
+    def __init__(self, dll_name, device_id, kbps, q, raw=False, channel=None):
         self.q, self.alive, self.lock = q, True, threading.Lock()
+        self.raw = raw
         self.sa = None
         self.periodic = {}                               # pgn -> [interval_s, next_t, da, sa, prio, data]
         self.last_kick = time.time()
@@ -349,10 +359,19 @@ class RP1210Gateway:
                 pass
 
         self.name = f"{dll_name}:{device_id}"
-        cid = d.RP1210_ClientConnect(None, device_id, f"J1939:Baud={kbps}".encode(), 0, 0, 0)
-        if cid < 0 or cid > 127:                         # 0..127 = client id, else error code
-            raise OSError(f"ClientConnect failed: {self._err(cid)}")
-        self.cid = cid
+        proto = "CAN" if raw else "J1939"
+        if channel is None:
+            tries = [f"{proto}:Baud={kbps}"]
+        else:   # drivers differ on the separator, so try the common spellings
+            tries = [f"{proto}:Baud={kbps};Channel={channel}", f"{proto}:Baud={kbps},Channel={channel}",
+                     f"{proto}:Channel={channel};Baud={kbps}"]
+        for conn in tries:
+            cid = d.RP1210_ClientConnect(None, device_id, conn.encode(), 0, 0, 0)
+            if 0 <= cid <= 127:                          # 0..127 = client id, else error code
+                break
+        else:
+            raise OSError(f"ClientConnect '{tries[0]}' failed: {self._err(cid)}")
+        self.cid, self.conn = cid, conn
 
         self._winmm = None
         try:
@@ -361,7 +380,8 @@ class RP1210Gateway:
         except Exception:
             self._winmm = None
 
-        self._log(f"RP1210 {self.name} connected (client {cid}, J1939 @ {kbps}k)")
+        self._log(f"RP1210 {self.name} connected (client {cid}, \"{conn}\")"
+                  + ("  -  raw CAN, listen-only" if raw else ""))
         threading.Thread(target=self._reader, daemon=True).start()
         threading.Thread(target=self._periodic_tx, daemon=True).start()
         threading.Thread(target=self._heartbeat, daemon=True).start()
@@ -415,6 +435,10 @@ class RP1210Gateway:
             self.dll.RP1210_SendCommand(RP_SET_ALL_FILTERS_PASS, self.cid, b"", 0)
 
     def claim(self, name8, sa):
+        if self.raw:
+            self._log("RAW CAN mode is listen-only: reconnect in J1939 mode to claim an address.")
+            self._put([REPSTATUS, 4, 254])
+            return
         # Protect_J1939_Address block: address(1), NAME(8, LSB first), 0 = block until claim done.
         # The claim takes a few hundred ms, so run it off the UI thread; the result comes back as REPSTATUS.
         data = bytes([sa & 0xFF]) + bytes(name8[:8]).ljust(8, b"\x00") + bytes([0])
@@ -434,6 +458,9 @@ class RP1210Gateway:
 
     def tx(self, pgn, da, sa, prio, data):
         # RP1210 J1939 send block: PGN(3 LE), how/priority, source, dest, data
+        if self.raw:
+            self._log("RAW CAN mode is listen-only: nothing sent.", every=5.0)
+            return
         msg = bytes([pgn & 0xFF, (pgn >> 8) & 0xFF, (pgn >> 16) & 0xFF, prio & 7, sa & 0xFF, da & 0xFF]) + bytes(data)
         with self.lock:
             if not self.alive:
@@ -441,6 +468,8 @@ class RP1210Gateway:
             r = self.dll.RP1210_SendMessage(self.cid, msg, len(msg), 0, 1)
         if r != 0:
             self._log(f"RP1210 send PGN 0x{pgn:05X} failed: {self._err(r)}", every=2.0)
+        else:
+            self.q.put(("tx", (pgn, da, sa, prio, bytes(data)), time.time()))          # for the CAN log
 
     def tx_periodic(self, pgn, da, sa, prio, ms, data):
         if ms == 0:
@@ -468,7 +497,11 @@ class RP1210Gateway:
                     return
             if 0 < n <= len(buf):
                 self.link_ok = True
-                if n >= 10:                              # timestamp(4) + PGN(3) + how(1) + src(1) + dst(1)
+                if self.raw:
+                    fr = parse_rp1210_can(buf.raw[:n])
+                    if fr:
+                        self.q.put(("can", fr, time.time()))
+                elif n >= 10:                              # timestamp(4) + PGN(3) + how(1) + src(1) + dst(1)
                     raw = buf.raw[:n]
                     pgn = raw[4] | (raw[5] << 8) | (raw[6] << 16)
                     src, dst, pdata = raw[8], raw[9], raw[10:]
@@ -514,6 +547,267 @@ class RP1210Gateway:
                 self._winmm.timeEndPeriod(1)
             except Exception:
                 pass
+
+
+# =============================================================== CAN logger
+PGN_NAMES = {
+    0x0000: "TSC1", 0x0100: "TC1", 0xC000: "ERC1/TC?", 0xD000: "ATL", 0xDF00: "EEC12", 0xE000: "CM3",
+    0xE800: "ACKM", 0xEA00: "REQUEST", 0xEB00: "TP.DT", 0xEC00: "TP.CM", 0xEE00: "ADDR CLAIM",
+    0xEF00: "PROP A", 0x1EF00: "PROP A2",
+    0xF000: "ERC1", 0xF001: "EBC1", 0xF002: "ETC1", 0xF003: "EEC2", 0xF004: "EEC1", 0xF005: "ETC2",
+    0xF00A: "EGF1", 0xF00E: "AT1IG1",
+    0xFD7C: "DPFC1", 0xFDB2: "AT1OG1", 0xFE56: "AT1T1I", 0xFEBD: "FD", 0xFEBF: "EBC2", 0xFEC1: "VDHR",
+    0xFECA: "DM1", 0xFECB: "DM2", 0xFECC: "DM3", 0xFED9: "AUXIO1", 0xFEDA: "SOFT", 0xFEDF: "EEC3",
+    0xFEE4: "SHUTDN", 0xFEE5: "HOURS", 0xFEE6: "TD", 0xFEE9: "LFC", 0xFEEA: "VW", 0xFEEB: "CI",
+    0xFEEC: "VI", 0xFEEE: "ET1", 0xFEEF: "EFL/P1", 0xFEF1: "CCVS", 0xFEF2: "LFE", 0xFEF5: "AMB",
+    0xFEF6: "IC1", 0xFEF7: "VEP1", 0xFEF8: "TRF1", 0xFEFC: "DD", 0xFEFF: "WFI", 0xFEA4: "ET2",
+}
+
+
+def pgn_name(pgn):
+    if pgn is None:
+        return ""
+    if pgn in PGN_NAMES:
+        return PGN_NAMES[pgn]
+    if 0xFF00 <= pgn <= 0xFFFF:
+        return "PROP B"
+    return ""
+
+
+def is_pdu1(pgn):
+    return ((pgn >> 8) & 0xFF) < 240
+
+
+def j1939_split(can_id):
+    """29-bit CAN ID -> (priority, PGN, destination, source). PDU1 PGNs have the DA byte cleared."""
+    prio, pgn, sa = (can_id >> 26) & 7, (can_id >> 8) & 0x3FFFF, can_id & 0xFF
+    if is_pdu1(pgn):
+        return prio, pgn & 0x3FF00, pgn & 0xFF, sa
+    return prio, pgn, 255, sa
+
+
+def j1939_id(pgn, da, sa, prio):
+    """(PGN, destination, source, priority) -> 29-bit CAN ID."""
+    if is_pdu1(pgn):
+        pgn = (pgn & 0x3FF00) | (da & 0xFF)
+    return ((prio & 7) << 26) | ((pgn & 0x3FFFF) << 8) | (sa & 0xFF)
+
+
+def parse_rp1210_can(raw, echo=False):
+    """RP1210 'CAN' ReadMessage buffer -> (extended, can_id, data), or None.
+    Layout: timestamp(4, MSB first) [echo(1)] type(1: 0 = 11-bit, 1 = 29-bit) id(2 or 4, MSB first) data."""
+    i = 4 + (1 if echo else 0)
+    if len(raw) < i + 3:
+        return None
+    typ = raw[i]
+    i += 1
+    if typ == 1:
+        if len(raw) < i + 4:
+            return None
+        return True, int.from_bytes(raw[i:i + 4], "big") & 0x1FFFFFFF, bytes(raw[i + 4:i + 12])
+    if typ == 0:
+        return False, int.from_bytes(raw[i:i + 2], "big") & 0x7FF, bytes(raw[i + 2:i + 10])
+    return None
+
+
+def fmt_id(ext, can_id):
+    return f"{can_id:08X}" if ext else f"{can_id:03X}"
+
+
+def fmt_data(data, limit=64):
+    s = " ".join(f"{b:02X}" for b in data[:limit])
+    return s + (" …" if len(data) > limit else "")
+
+
+Frame = namedtuple("Frame", "t dir ext id pgn sa da prio data chg")
+
+
+class NumFilter:
+    """One filter field. Comma- or space-separated terms:
+         F004          a single value
+         FEE0-FEFF     a range
+         18FEF1xx      hex with x wildcards (ID / PGN fields)
+         !EA00         exclude (any of the above)
+    An empty field matches everything. Hex fields accept plain hex; decimal fields take 0x for hex."""
+
+    def __init__(self, text="", hex_default=True):
+        self.text, self.hex = text.strip(), hex_default
+        self.inc, self.exc = [], []
+        for tok in re.split(r"[,\s]+", self.text):
+            if not tok:
+                continue
+            neg = tok.startswith("!")
+            tok = tok.lstrip("!")
+            if not tok:
+                raise ValueError("empty term after '!'")
+            (self.exc if neg else self.inc).append(self._term(tok))
+
+    def _num(self, s):
+        s = s.strip()
+        if s.lower().startswith("0x"):
+            return int(s[2:], 16)
+        return int(s, 16 if self.hex else 10)
+
+    def _term(self, tok):
+        low = tok.lower()
+        h = low[2:] if low.startswith("0x") else low
+        if "x" in h and "-" not in h:
+            if not re.fullmatch(r"[0-9a-fx]+", h):
+                raise ValueError(f"bad term '{tok}'")
+            val = int(h.replace("x", "0"), 16)
+            mask = int("".join("0" if c == "x" else "f" for c in h), 16)
+            return ("m", val, mask)
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            lo, hi = self._num(a), self._num(b)
+            return ("r", min(lo, hi), max(lo, hi))
+        v = self._num(tok)
+        return ("r", v, v)
+
+    @staticmethod
+    def _hit(term, v):
+        if term[0] == "m":
+            return (v & term[2]) == term[1]
+        return term[1] <= v <= term[2]
+
+    def match(self, v):
+        if v is None:                       # field doesn't apply (e.g. no PGN on an 11-bit frame)
+            return not self.inc
+        if any(self._hit(t, v) for t in self.exc):
+            return False
+        return not self.inc or any(self._hit(t, v) for t in self.inc)
+
+
+class LogFilter:
+    def __init__(self, ids="", pgns="", sas="", das="", rx=True, tx=True, ext=True, std=True):
+        self.ids, self.pgns = NumFilter(ids), NumFilter(pgns)
+        self.sas, self.das = NumFilter(sas, hex_default=False), NumFilter(das, hex_default=False)
+        self.rx, self.tx, self.ext, self.std = rx, tx, ext, std
+
+    def match(self, f):
+        if not (self.rx if f.dir == "RX" else self.tx):
+            return False
+        if not (self.ext if f.ext else self.std):
+            return False
+        return (self.ids.match(f.id) and self.pgns.match(f.pgn)
+                and self.sas.match(f.sa) and self.das.match(f.da))
+
+
+class LogWriter:
+    """Writes frames to disk. Formats: 'csv' (spreadsheet) or 'candump' (Linux can-utils `candump -l`,
+    opens in SavvyCAN / python-can). candump can't hold reassembled multi-packet messages (> 8 bytes);
+    those are skipped there and counted."""
+
+    def __init__(self, path, fmt):
+        self.path, self.fmt = path, fmt
+        self.f = open(path, "w", newline="", encoding="utf-8", buffering=1 << 16)
+        self.n = self.skipped = 0
+        self.t0 = None
+        if fmt == "csv":
+            self.f.write("time_epoch,rel_s,dir,id,format,pgn,pgn_name,sa,da,prio,len,data\n")
+
+    def write(self, fr):
+        if self.t0 is None:
+            self.t0 = fr.t
+        if self.fmt == "candump":
+            if len(fr.data) > 8:
+                self.skipped += 1
+                return
+            self.f.write(f"({fr.t:.6f}) can0 {fmt_id(fr.ext, fr.id)}#{fr.data.hex().upper()}\n")
+        else:
+            pgn = "" if fr.pgn is None else f"{fr.pgn:05X}"
+            self.f.write(f"{fr.t:.6f},{fr.t - self.t0:.6f},{fr.dir},{fmt_id(fr.ext, fr.id)},"
+                         f"{'29' if fr.ext else '11'},{pgn},{pgn_name(fr.pgn)},"
+                         f"{'' if fr.sa is None else fr.sa},{'' if fr.da is None else fr.da},"
+                         f"{'' if fr.prio is None else fr.prio},{len(fr.data)},{fmt_data(fr.data, 4096)}\n")
+        self.n += 1
+
+    def size(self):
+        try:
+            return self.f.tell()
+        except (OSError, ValueError):
+            return 0
+
+    def flush(self):
+        try:
+            self.f.flush()
+        except (OSError, ValueError):
+            pass
+
+    def close(self):
+        try:
+            self.f.close()
+        except OSError:
+            pass
+
+
+class CanLogger:
+    """Every frame seen (RX and TX), kept in a ring buffer, with per-ID statistics and optional recording.
+    Runs on the UI thread (fed from App.drain), so it needs no locking."""
+    MAX_BUF = 100_000
+
+    def __init__(self):
+        self.filter = LogFilter()
+        self.rec, self.rec_filtered = None, False
+        self.clear()
+
+    def clear(self):
+        self.buf = deque(maxlen=self.MAX_BUF)
+        self.pending = deque(maxlen=20_000)             # frames the log window hasn't shown yet
+        self.stats = {}                                 # (ext, id, dir) -> per-ID statistics
+        self.total, self.t0 = 0, None
+
+    def add(self, t, direction, ext, can_id, data, pgn=None, sa=None, da=None, prio=None):
+        data = bytes(data)
+        if ext:
+            if pgn is None:
+                prio, pgn, da, sa = j1939_split(can_id)
+            elif is_pdu1(pgn):
+                pgn &= 0x3FF00
+        key = (ext, can_id, direction)
+        st = self.stats.get(key)
+        if st is None:
+            chg = True
+            st = self.stats[key] = {"n": 0, "period": None, "last": t, "mask": set(), "f": None}
+        else:
+            prev = st["f"].data
+            chg = data != prev
+            if chg:
+                st["mask"].update(i for i in range(max(len(data), len(prev))) if data[i:i + 1] != prev[i:i + 1])
+            dt = t - st["last"]
+            if dt > 0:
+                st["period"] = dt if st["period"] is None else st["period"] * 0.8 + dt * 0.2
+        f = Frame(t, direction, ext, can_id, pgn, sa, da, prio, data, chg)
+        st["n"] += 1
+        st["last"], st["f"] = t, f
+        self.buf.append(f)
+        self.pending.append(f)
+        self.total += 1
+        if self.t0 is None:
+            self.t0 = t
+        if self.rec and (not self.rec_filtered or self.filter.match(f)):
+            self.rec.write(f)
+        return f
+
+    def start_rec(self, path, fmt, filtered):
+        self.stop_rec()
+        self.rec, self.rec_filtered = LogWriter(path, fmt), filtered
+
+    def stop_rec(self):
+        rec, self.rec = self.rec, None
+        if rec:
+            rec.close()
+        return rec
+
+    def save_buffer(self, path, fmt, filtered):
+        w = LogWriter(path, fmt)
+        try:
+            for f in list(self.buf):
+                if not filtered or self.filter.match(f):
+                    w.write(f)
+        finally:
+            w.close()
+        return w
 
 
 # =============================================================== demo engine
@@ -1089,6 +1383,399 @@ def pick(fams, *names):
     return "TkDefaultFont"
 
 
+# =============================================================== CAN log window
+class CanLogWindow(tk.Toplevel):
+    """CAN LOG window: live trace, per-ID summary, filters and recording to file."""
+    MAX_ROWS = 3000            # trace rows kept on screen
+    MAX_INSERT = 400           # trace rows added per 100 ms tick (the file still gets every frame)
+    STD_COLOR = "#c4b5fd"      # 11-bit frames
+    TRACE_COLS = (("time", "TIME s", 82, "e"), ("dir", "DIR", 38, "center"), ("id", "ID", 86, "w"),
+                  ("pgn", "PGN", 58, "w"), ("name", "NAME", 92, "w"), ("sa", "SA", 38, "e"),
+                  ("da", "DA", 38, "e"), ("prio", "P", 24, "center"), ("len", "LEN", 36, "e"),
+                  ("data", "DATA", 360, "w"))
+    SUM_COLS = (("id", "ID", 86, "w"), ("dir", "DIR", 38, "center"), ("pgn", "PGN", 58, "w"),
+                ("name", "NAME", 92, "w"), ("sa", "SA", 38, "e"), ("da", "DA", 38, "e"),
+                ("count", "COUNT", 70, "e"), ("hz", "RATE Hz", 64, "e"), ("ms", "PERIOD ms", 84, "e"),
+                ("len", "LEN", 36, "e"), ("data", "LAST DATA", 250, "w"), ("chg", "CHANGING BYTES", 120, "w"))
+
+    def __init__(self, app):
+        super().__init__(app, bg=BG)
+        self.app, self.lg = app, app.canlog
+        self.title(f"CAN Log  ·  {APP_NAME}")
+        self.geometry(f"{px(1180)}x{px(680)}")
+        try:
+            if sys.platform == "win32":
+                self.iconbitmap(resource_path("assets/icon.ico"))
+        except Exception:
+            pass
+        self.paused, self.skipped = False, 0
+        self.sort_col, self.sort_rev = "id", False
+        self._last_total, self._last_t, self.rate = self.lg.total, time.time(), 0.0
+        self._n = 0
+        self._style()
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.rebuild()
+        self.after(100, self._tick)
+
+    # ------------------------------------------------------------ layout
+    def _style(self):
+        st = ttk.Style(self)
+        st.configure("Log.Treeview", background=PANEL2, fieldbackground=PANEL2, foreground=TEXT,
+                     bordercolor=BORDER, lightcolor=PANEL2, darkcolor=PANEL2, rowheight=px(19),
+                     font=(F["mono"], 9))
+        st.map("Log.Treeview", background=[("selected", blend(PANEL2, ACCENT, 0.35))],
+               foreground=[("selected", TEXT)])
+        st.configure("Log.Treeview.Heading", background=PANEL, foreground=MUTED, bordercolor=BORDER,
+                     lightcolor=PANEL, darkcolor=PANEL, relief="flat", font=(F["ui"], 8, "bold"))
+        st.map("Log.Treeview.Heading", background=[("active", PANEL2)])
+        st.configure("Log.TNotebook", background=BG, borderwidth=0, tabmargins=0)
+        st.configure("Log.TNotebook.Tab", background=PANEL, foreground=MUTED, padding=(px(14), px(5)),
+                     font=(F["ui"], 9, "bold"), borderwidth=0)
+        st.map("Log.TNotebook.Tab", background=[("selected", PANEL2)], foreground=[("selected", ACCENT)])
+        st.configure("Log.Vertical.TScrollbar", background=PANEL2, troughcolor=PANEL, bordercolor=PANEL,
+                     arrowcolor=MUTED, lightcolor=PANEL2, darkcolor=PANEL2)
+
+    def _check(self, parent, text, var, cmd):
+        return tk.Checkbutton(parent, text=text, variable=var, command=cmd, bg=PANEL, fg=TEXT,
+                              selectcolor=PANEL2, activebackground=PANEL, activeforeground=TEXT,
+                              highlightthickness=0, bd=0, font=(F["ui"], 9, "bold"))
+
+    def _entry(self, parent, w):
+        e = tk.Entry(parent, width=w, bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat",
+                     highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT,
+                     font=(F["mono"], 10))
+        e.bind("<Return>", lambda ev: self.apply_filter())
+        return e
+
+    def _build(self):
+        lbl = lambda p, t: tk.Label(p, text=t, bg=PANEL, fg=MUTED, font=(F["ui"], 8, "bold"))
+
+        # ---- recording / view controls
+        top = tk.Frame(self, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+        top.pack(fill="x", padx=px(10), pady=(px(10), px(4)))
+        row = tk.Frame(top, bg=PANEL)
+        row.pack(fill="x", padx=px(10), pady=(px(8), px(4)))
+        self.btn_rec = mkbtn(row, "● REC", self.toggle_rec, bg=PANEL2, fg=CRIT)
+        self.btn_rec.pack(side="left")
+        lbl(row, "FORMAT").pack(side="left", padx=(px(10), px(4)))
+        self.fmt = ttk.Combobox(row, width=16, state="readonly", font=(F["ui"], 9),
+                                values=["CSV (.csv)", "candump (.log)"])
+        self.fmt.current(0)
+        self.fmt.pack(side="left")
+        self.v_recfilt = tk.BooleanVar(value=False)
+        self._check(row, "Record filtered only", self.v_recfilt, self._recfilt_changed).pack(side="left", padx=px(10))
+        mkbtn(row, "SAVE BUFFER…", self.save_buffer).pack(side="left", padx=(px(4), 0))
+        self.btn_pause = mkbtn(row, "PAUSE", self.toggle_pause)
+        self.btn_pause.pack(side="left", padx=(px(16), px(4)))
+        mkbtn(row, "CLEAR", self.clear).pack(side="left", padx=px(4))
+        self.v_changed = tk.BooleanVar(value=False)
+        self._check(row, "Changed data only", self.v_changed, self.rebuild).pack(side="left", padx=px(10))
+        self.v_scroll = tk.BooleanVar(value=True)
+        self._check(row, "Auto-scroll", self.v_scroll, lambda: None).pack(side="left")
+
+        # ---- filters
+        frow = tk.Frame(top, bg=PANEL)
+        frow.pack(fill="x", padx=px(10), pady=(px(4), px(8)))
+        self.e = {}
+        for key, text, w in (("ids", "ID (hex)", 22), ("pgns", "PGN (hex)", 18), ("sas", "SA", 10), ("das", "DA", 10)):
+            lbl(frow, text).pack(side="left", padx=(0, px(4)))
+            self.e[key] = self._entry(frow, w)
+            self.e[key].pack(side="left", padx=(0, px(10)), ipady=px(2))
+        self.v_dir = {k: tk.BooleanVar(value=True) for k in ("rx", "tx", "ext", "std")}
+        for k, t in (("rx", "RX"), ("tx", "TX"), ("ext", "29-bit"), ("std", "11-bit")):
+            self._check(frow, t, self.v_dir[k], self.apply_filter).pack(side="left", padx=(0, px(6)))
+        mkbtn(frow, "APPLY", self.apply_filter, bg=ACCENT, fg=BG).pack(side="left", padx=(px(8), px(4)))
+        mkbtn(frow, "RESET", self.reset_filter).pack(side="left")
+        self.f_msg = tk.Label(top, text="Terms: F004 · FEE0-FEFF · 18FEF1xx · !EA00 (exclude). "
+                                        "SA/DA decimal (0x for hex). Right-click a row for quick filters.",
+                              bg=PANEL, fg=DIM, font=(F["ui"], 8), anchor="w")
+        self.f_msg.pack(fill="x", padx=px(10), pady=(0, px(6)))
+
+        # ---- views
+        nb = ttk.Notebook(self, style="Log.TNotebook")
+        nb.pack(fill="both", expand=True, padx=px(10))
+        self.trace = self._tree(nb, self.TRACE_COLS)
+        self.summary = self._tree(nb, self.SUM_COLS, sortable=True)
+        nb.add(self.trace.master, text="TRACE")
+        nb.add(self.summary.master, text="SUMMARY  ·  ONE ROW PER ID")
+
+        # ---- status
+        self.status = tk.Label(self, text="", bg=BG, fg=MUTED, font=(F["mono"], 9), anchor="w")
+        self.status.pack(fill="x", padx=px(12), pady=(px(4), px(8)))
+
+        self.menu = tk.Menu(self, tearoff=0, bg=PANEL2, fg=TEXT, activebackground=ACCENT, activeforeground=BG)
+        for tv in (self.trace, self.summary):
+            tv.bind("<Button-3>", self._popup)
+            tv.bind("<Button-2>", self._popup)          # macOS right-click
+
+    def _tree(self, parent, cols, sortable=False):
+        fr = tk.Frame(parent, bg=PANEL)
+        tv = ttk.Treeview(fr, columns=[c[0] for c in cols], show="headings", style="Log.Treeview",
+                          selectmode="browse")
+        for cid, head, w, anchor in cols:
+            tv.heading(cid, text=head, anchor=anchor if anchor != "e" else "e",
+                       command=(lambda c=cid: self.sort_by(c)) if sortable else "")
+            tv.column(cid, width=px(w), minwidth=px(24), anchor=anchor, stretch=(cid in ("data",)))
+        sb = ttk.Scrollbar(fr, orient="vertical", command=tv.yview, style="Log.Vertical.TScrollbar")
+        tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tv.pack(side="left", fill="both", expand=True)
+        tv.tag_configure("tx", foreground=WARN)
+        tv.tag_configure("std", foreground=self.STD_COLOR)
+        tv.tag_configure("stale", foreground=DIM)
+        return tv
+
+    # ------------------------------------------------------------ rows
+    def _show(self, f):
+        return self.lg.filter.match(f) and (f.chg or not self.v_changed.get())
+
+    @staticmethod
+    def _tags(f):
+        return ("tx",) if f.dir == "TX" else () if f.ext else ("std",)
+
+    def _trace_row(self, f):
+        j = f.pgn is not None
+        return (f"{f.t - (self.lg.t0 or f.t):.3f}", f.dir, fmt_id(f.ext, f.id),
+                f"{f.pgn:05X}" if j else "-", pgn_name(f.pgn), f.sa if j else "-", f.da if j else "-",
+                f.prio if j else "-", len(f.data), fmt_data(f.data))
+
+    def rebuild(self):
+        """Redraw the trace from the buffer (after a filter change, clear or un-pause)."""
+        self.trace.delete(*self.trace.get_children())
+        rows = []
+        for f in reversed(self.lg.buf):
+            if self._show(f):
+                rows.append(f)
+                if len(rows) >= self.MAX_ROWS:
+                    break
+        for f in reversed(rows):
+            self.trace.insert("", "end", values=self._trace_row(f), tags=self._tags(f))
+        self.lg.pending.clear()
+        self.skipped = 0
+        if self.v_scroll.get():
+            self.trace.yview_moveto(1)
+        self.summary.delete(*self.summary.get_children())
+        self._update_summary()
+
+    def _update_summary(self):
+        now = time.time()
+        live = set()
+        for (ext, cid, d), st in self.lg.stats.items():
+            f = st["f"]
+            if not self.lg.filter.match(f):
+                continue
+            iid = f"{int(ext)}-{cid}-{d}"
+            live.add(iid)
+            per = st["period"]
+            stale = now - st["last"] > max(2.0, 3 * (per or 0))
+            j = f.pgn is not None
+            vals = (fmt_id(ext, cid), d, f"{f.pgn:05X}" if j else "-", pgn_name(f.pgn),
+                    f.sa if j else "-", f.da if j else "-", st["n"],
+                    "0" if stale or not per else f"{1 / per:.1f}", "-" if not per else f"{per * 1000:.0f}",
+                    len(f.data), fmt_data(f.data, 16), " ".join(str(i) for i in sorted(st["mask"])))
+            tags = ("stale",) if stale else self._tags(f)
+            if self.summary.exists(iid):
+                self.summary.item(iid, values=vals, tags=tags)
+            else:
+                self.summary.insert("", "end", iid=iid, values=vals, tags=tags)
+        gone = [i for i in self.summary.get_children() if i not in live]
+        if gone:
+            self.summary.delete(*gone)
+        self._sort()
+
+    def sort_by(self, col):
+        self.sort_rev = (not self.sort_rev) if col == self.sort_col else col in ("count", "hz")
+        self.sort_col = col
+        self._sort()
+
+    def _sort(self):
+        col, tv = self.sort_col, self.summary
+
+        def key(i):
+            v = tv.set(i, col)
+            try:
+                if col in ("sa", "da", "count", "hz", "ms", "len"):
+                    return (0, float(v), "")
+                if col in ("id", "pgn"):
+                    return (0, int(v, 16), "")
+            except ValueError:
+                pass
+            return (1, 0, v)
+        items = sorted(tv.get_children(), key=key, reverse=self.sort_rev)
+        for n, i in enumerate(items):
+            if tv.index(i) != n:
+                tv.move(i, "", n)
+
+    # ------------------------------------------------------------ periodic update
+    def _tick(self):
+        if not self.winfo_exists():
+            return
+        lg = self.lg
+        new, lg.pending = lg.pending, deque(maxlen=lg.pending.maxlen)
+        if not self.paused:
+            shown = [f for f in new if self._show(f)]
+            if len(shown) > self.MAX_INSERT:
+                self.skipped += len(shown) - self.MAX_INSERT
+                shown = shown[-self.MAX_INSERT:]
+            for f in shown:
+                self.trace.insert("", "end", values=self._trace_row(f), tags=self._tags(f))
+            kids = self.trace.get_children()
+            if len(kids) > self.MAX_ROWS:
+                self.trace.delete(*kids[:len(kids) - self.MAX_ROWS])
+            if shown and self.v_scroll.get():
+                self.trace.yview_moveto(1)
+        self._n += 1
+        if self._n % 5 == 0:                            # summary + status twice a second
+            now = time.time()
+            self.rate = (lg.total - self._last_total) / max(1e-3, now - self._last_t)
+            self._last_total, self._last_t = lg.total, now
+            if not self.paused:
+                self._update_summary()
+            self._status()
+            if lg.rec:
+                lg.rec.flush()
+        self.after(100, self._tick)
+
+    def _status(self):
+        lg = self.lg
+        s = (f"Frames {lg.total:,}  ·  {self.rate:,.0f}/s  ·  IDs {len(lg.stats)}  ·  "
+             f"buffer {len(lg.buf):,}/{lg.MAX_BUF:,}")
+        if self.paused:
+            s += "  ·  PAUSED"
+        if self.skipped:
+            s += f"  ·  display skipped {self.skipped:,} (too fast; the file has them all)"
+        if lg.rec:
+            r = lg.rec
+            s += f"  ·  ● REC {os.path.basename(r.path)}  {r.n:,} frames  {r.size() / 1e6:.2f} MB"
+            if r.skipped:
+                s += f"  ({r.skipped} multi-packet skipped)"
+        self.status.config(text=s, fg=CRIT if lg.rec else MUTED)
+
+    # ------------------------------------------------------------ actions
+    def apply_filter(self):
+        try:
+            flt = LogFilter(*(self.e[k].get() for k in ("ids", "pgns", "sas", "das")),
+                            *(self.v_dir[k].get() for k in ("rx", "tx", "ext", "std")))
+        except ValueError as ex:
+            self.f_msg.config(text=f"Filter error: {ex}", fg=CRIT)
+            return
+        self.f_msg.config(text="Filter applied." if any(self.e[k].get().strip() for k in self.e)
+                          else "No filter: showing all frames.", fg=MUTED)
+        self.lg.filter = flt
+        self.rebuild()
+
+    def reset_filter(self):
+        for e in self.e.values():
+            e.delete(0, "end")
+        for v in self.v_dir.values():
+            v.set(True)
+        self.apply_filter()
+
+    def _set_filter(self, key, text, add=False):
+        e = self.e[key]
+        cur = e.get().strip()
+        e.delete(0, "end")
+        e.insert(0, f"{cur}, {text}" if add and cur else text)
+        self.apply_filter()
+
+    def _popup(self, ev):
+        tv = ev.widget
+        iid = tv.identify_row(ev.y)
+        if not iid:
+            return
+        tv.selection_set(iid)
+        v = tv.set(iid)
+        m = self.menu
+        m.delete(0, "end")
+        m.add_command(label=f"Show only ID {v['id']}", command=lambda: self._set_filter("ids", v["id"]))
+        m.add_command(label=f"Hide ID {v['id']}", command=lambda: self._set_filter("ids", "!" + v["id"], add=True))
+        if v["pgn"] != "-":
+            m.add_command(label=f"Show only PGN {v['pgn']}", command=lambda: self._set_filter("pgns", v["pgn"]))
+            m.add_command(label=f"Hide PGN {v['pgn']}",
+                          command=lambda: self._set_filter("pgns", "!" + v["pgn"], add=True))
+            m.add_command(label=f"Show only SA {v['sa']}", command=lambda: self._set_filter("sas", str(v["sa"])))
+        m.add_separator()
+        m.add_command(label="Copy row", command=lambda: self._copy("  ".join(str(x) for x in tv.item(iid, "values"))))
+        m.add_command(label="Reset filters", command=self.reset_filter)
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    def _copy(self, s):
+        self.clipboard_clear()
+        self.clipboard_append(s)
+
+    def _fmt(self):
+        return "candump" if self.fmt.current() == 1 else "csv"
+
+    def _ask_path(self, prefix):
+        fmt = self._fmt()
+        ext = ".log" if fmt == "candump" else ".csv"
+        docs = os.path.join(os.path.expanduser("~"), "Documents")
+        return filedialog.asksaveasfilename(
+            parent=self, title="Save CAN log", defaultextension=ext,
+            initialdir=docs if os.path.isdir(docs) else os.path.expanduser("~"),
+            initialfile=f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}{ext}",
+            filetypes=[("candump log", "*.log")] if fmt == "candump" else [("CSV", "*.csv")])
+
+    def toggle_rec(self):
+        if self.lg.rec:
+            r = self.lg.stop_rec()
+            self.app.logmsg(f"CAN log saved: {r.path} ({r.n:,} frames)")
+        else:
+            path = self._ask_path("canlog")
+            if not path:
+                return
+            try:
+                self.lg.start_rec(path, self._fmt(), self.v_recfilt.get())
+            except OSError as ex:
+                return messagebox.showerror("Record", str(ex), parent=self)
+            self.app.logmsg(f"CAN log recording to {path}")
+        self.sync_rec()
+
+    def sync_rec(self):
+        rec = self.lg.rec is not None
+        self.btn_rec.config(text="■ STOP REC" if rec else "● REC")
+        self.btn_rec.recolor(CRIT if rec else PANEL2, "#ffffff" if rec else CRIT)
+        self.fmt.config(state="disabled" if rec else "readonly")
+        self.app.sync_log_button()
+        self._status()
+
+    def _recfilt_changed(self):
+        self.lg.rec_filtered = self.v_recfilt.get()
+
+    def save_buffer(self):
+        if not self.lg.buf:
+            return messagebox.showinfo("Save buffer", "The buffer is empty.", parent=self)
+        path = self._ask_path("canbuffer")
+        if not path:
+            return
+        try:
+            w = self.lg.save_buffer(path, self._fmt(), self.v_recfilt.get())
+        except OSError as ex:
+            return messagebox.showerror("Save buffer", str(ex), parent=self)
+        note = f", {w.skipped} multi-packet skipped" if w.skipped else ""
+        self.app.logmsg(f"CAN buffer saved: {path} ({w.n:,} frames{note})")
+        self.f_msg.config(text=f"Saved {w.n:,} frames to {path}{note}", fg=OK)
+
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.btn_pause.config(text="RESUME" if self.paused else "PAUSE")
+        self.btn_pause.recolor(WARN if self.paused else PANEL2, BG if self.paused else TEXT)
+        if not self.paused:
+            self.rebuild()
+        self._status()
+
+    def clear(self):
+        self.lg.clear()
+        self._last_total = 0
+        self.rebuild()
+        self._status()
+
+    def close(self):
+        self.app.logwin = None
+        self.destroy()
+
+
 # =============================================================== app
 class App(tk.Tk):
     def __init__(self):
@@ -1127,6 +1814,7 @@ class App(tk.Tk):
         self.rate_n, self.rate_t, self.rate = 0, time.time(), 0
         self.arm_time, self.base_mode, self.arm_rpm = 0, None, 0
         self._upd_pending, self._dtc_text = False, None
+        self.canlog, self.logwin = CanLogger(), None
         self._style()
         self._build()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1189,7 +1877,7 @@ class App(tk.Tk):
         ctl = tk.Frame(hdr, bg=BG)
         ctl.pack(side="right")
         self._lbl(ctl, "PORT", bg=BG).pack(side="left", padx=(0, px(4)))
-        self.port = ttk.Combobox(ctl, width=32, values=self.ports(), font=(F["ui"], 10),
+        self.port = ttk.Combobox(ctl, width=24, values=self.ports(), font=(F["ui"], 10),
                                  style="Port.TCombobox", postcommand=lambda: self._widen_dropdown(self.port))
         self.port.pack(side="left")
         if self.port["values"]:
@@ -1200,9 +1888,18 @@ class App(tk.Tk):
         self.baud.set("115200")
         self.baud.pack(side="left")
         self._lbl(ctl, "CAN", bg=BG).pack(side="left", padx=(px(8), px(4)))
-        self.can = ttk.Combobox(ctl, width=4, values=["250", "500"], font=(F["ui"], 10))
+        self.can = ttk.Combobox(ctl, width=4, values=["250", "500", "125", "1000"], font=(F["ui"], 10))
         self.can.set("250")
         self.can.pack(side="left")
+        self._lbl(ctl, "MODE", bg=BG).pack(side="left", padx=(px(8), px(4)))
+        self.proto = ttk.Combobox(ctl, width=8, values=["J1939", "RAW CAN"], state="readonly", font=(F["ui"], 10))
+        self.proto.set("J1939")
+        self.proto.pack(side="left")
+        self._lbl(ctl, "CH", bg=BG).pack(side="left", padx=(px(8), px(4)))
+        self.chan = ttk.Combobox(ctl, width=7, values=["Default", "1", "2", "3", "4"], state="readonly",
+                                 font=(F["ui"], 10))
+        self.chan.set("Default")
+        self.chan.pack(side="left")
         self.btn_sound = mkbtn(ctl, "", self.toggle_sound)    # shown only while DEMO is connected
         self._sound_label()
         self.btn_conn = mkbtn(ctl, "CONNECT", self.toggle_conn, bg=ACCENT, fg=BG)
@@ -1320,8 +2017,12 @@ class App(tk.Tk):
         mkbtn(inner, "READ HOURS & FUEL", self.read_totals).pack(anchor="w")
 
         # ---- log
-        p, _, inner = self.panel(body, "LOG")
+        p, loghdr, inner = self.panel(body, "LOG")
         p.grid(row=2, column=0, columnspan=3, **g)
+        self.btn_log = mkbtn(loghdr, "CAN LOG  ·  TRACE / FILTER / RECORD", self.open_log, fg=ACCENT,
+                             font=(F["ui"], 8, "bold"))
+        self.btn_log.config(pady=px(2))
+        self.btn_log.pack(side="right")
         self.log = tk.Text(inner, height=5, bg=BG, fg=MUTED, relief="flat", bd=0, highlightthickness=0,
                            font=(F["mono"], 9), padx=px(6), pady=px(4))
         self.log.pack(fill="both", expand=True)
@@ -1398,18 +2099,29 @@ class App(tk.Tk):
         if self.gw:
             return self.disconnect()
         port = self.port.get()
+        raw = self.proto.get() == "RAW CAN"
+        try:
+            kbps = int(self.can.get())
+            ch = None if self.chan.get() in ("", "Default") else int(self.chan.get())
+        except ValueError:
+            return messagebox.showerror("Connect", "CAN speed must be a number in kbps, e.g. 250.")
+        is_rp = port in getattr(self, "rp_map", {})
         try:
             if port == "DEMO":
                 self.gw = DemoGateway(self.q)
-            elif port in getattr(self, "rp_map", {}):
+            elif is_rp:
                 dll, dev = self.rp_map[port]
-                self.gw = RP1210Gateway(dll, dev, int(self.can.get()), self.q)
+                self.gw = RP1210Gateway(dll, dev, kbps, self.q, raw=raw, channel=ch)
             elif serial is None:
                 return messagebox.showerror("Serial", "pyserial not installed:  pip install pyserial")
+            elif kbps not in (250, 500):
+                return messagebox.showerror("Connect", "The jCOM gateway supports 250 or 500 kbps only.")
             else:
                 self.gw = Gateway(port, int(self.baud.get()), self.q)
         except Exception as e:
             return messagebox.showerror("Connect", str(e))
+        if not is_rp and (raw or ch is not None):
+            self.logmsg("MODE RAW CAN and CH apply to RP1210 adapters only; using J1939 on the default channel.")
         self.claimed, self.sa = False, None
         self.vals, self.stamp, self.dm1 = {}, {}, {}
         self.rx_count, self.ack_count, self.seen, self.heart_errs = 0, 0, set(), None
@@ -1423,19 +2135,28 @@ class App(tk.Tk):
         self.btn_conn.recolor(PANEL2, TEXT)
         if isinstance(self.gw, DemoGateway):
             self.btn_sound.pack(side="left", padx=(px(12), 0), before=self.btn_conn)
-        self.logmsg(f"Opened {port} - reset @ {self.can.get()} kbps, listen-only")
+        mode = "RAW CAN" if self.raw_mode() else "J1939"
+        chs = f", channel {ch}" if is_rp and ch is not None else ""
+        self.logmsg(f"Opened {port} - {mode} @ {kbps} kbps{chs}, listen-only")
 
     def add_filters(self):
         if self.gw:
             self.gw.add_filter(0x100000)   # pass all PGNs
 
+    def raw_mode(self):
+        return bool(getattr(self.gw, "raw", False))
+
     def diag_report(self):
         if not self.gw:
             return
-        self.logmsg(f"Diag after 5 s: {self.rx_count} J1939 frames, {self.ack_count} gateway ACKs, "
-                    f"{len(self.seen)} unique PGN/SA")
+        kind = "CAN" if self.raw_mode() else "J1939"
+        self.logmsg(f"Diag after 5 s: {self.rx_count} {kind} frames, {self.ack_count} gateway ACKs, "
+                    f"{len(self.seen)} unique IDs")
         if self.rx_count == 0:
-            self.logmsg("  No J1939 traffic. Check key ON, CAN-H/CAN-L, 120 ohm at each end, 250 kbps.")
+            self.logmsg(f"  No {kind} traffic. Check key ON, CAN-H/CAN-L pins, ~60 ohm across them (power off), "
+                        f"CAN speed.")
+            if isinstance(self.gw, RP1210Gateway):
+                self.logmsg("  Multi-channel adapters (e.g. INLINE 8): try CH 1 or 2. Non-J1939 buses: try MODE RAW CAN.")
 
     def disconnect(self):
         self.stop()
@@ -1457,9 +2178,17 @@ class App(tk.Tk):
         self.logmsg(f"Claiming address {sa} ...")
         self.badge.config(text="CLAIMING…", bg=WARN, fg=BG)
 
+    def _listen_only(self, title):
+        if self.raw_mode():
+            messagebox.showwarning(title, "RAW CAN mode is listen-only. Reconnect with MODE J1939 to use this.")
+            return True
+        return False
+
     def arm(self):
         if not self.gw:
             return messagebox.showwarning("Arm", "Connect first.")
+        if self._listen_only("Arm"):
+            return
         rpm = self.vals.get("rpm") if time.time() - self.stamp.get("rpm", 0) < 1.5 else None
         if rpm is None or rpm < 400:
             return messagebox.showwarning("Arm", "Engine must be running (live RPM > 400).")
@@ -1520,6 +2249,8 @@ class App(tk.Tk):
     def read_totals(self):
         if not self.gw:
             return messagebox.showwarning("Read", "Connect first.")
+        if self._listen_only("Read"):
+            return
         if self.claimed:
             self.last_req = 0
             return
@@ -1555,18 +2286,40 @@ class App(tk.Tk):
                     if self.armed or self.pending_arm:
                         self.stop(m)
                     continue
+                if kind == "can":
+                    self.on_can(*m, t)
+                    continue
+                if kind == "tx":
+                    pgn, da, sa, prio, data = m
+                    self.canlog.add(t, "TX", True, j1939_id(pgn, da, sa, prio), data, pgn, sa, da, prio)
+                    continue
                 self.handle(m, t)
         except queue.Empty:
             pass
 
-    def handle(self, m, t):
+    def on_can(self, ext, can_id, data, t):
+        """A raw CAN frame (RP1210 RAW CAN mode): log it; 29-bit frames also feed the dashboard."""
+        self.canlog.add(t, "RX", ext, can_id, data)
+        self.rx_count += 1
+        self.rate_n += 1
+        if ext:
+            prio, pgn, da, sa = j1939_split(can_id)
+            self.handle(bytes([RXDATA, (pgn >> 16) & 0xFF, (pgn >> 8) & 0xFF, pgn & 0xFF, da, sa, prio]) + data,
+                        t, counted=True)
+        elif ("std", can_id) not in self.seen and len(self.seen) < 300:
+            self.seen.add(("std", can_id))
+            self.logmsg(f"New: 11-bit ID 0x{can_id:03X}  [{' '.join(f'{b:02X}' for b in data)}]")
+
+    def handle(self, m, t, counted=False):
         mid = m[0]
         if mid in (RXDATA, RXDATAX) and len(m) >= 7:
             pgn = (m[1] << 16) | (m[2] << 8) | m[3]
             sa = m[5]
             data = m[7:-8] if mid == RXDATAX else m[7:]
-            self.rx_count += 1
-            self.rate_n += 1
+            if not counted:                              # already counted and logged by on_can
+                self.rx_count += 1
+                self.rate_n += 1
+                self.canlog.add(t, "RX", True, j1939_id(pgn, m[4], sa, m[6] & 7), data, pgn, sa, m[4], m[6] & 7)
             if (pgn, sa) not in self.seen and len(self.seen) < 300:
                 self.seen.add((pgn, sa))
                 self.logmsg(f"New: PGN 0x{pgn:05X} ({pgn}) SA {sa} -> DA {m[4]}  "
@@ -1611,6 +2364,9 @@ class App(tk.Tk):
     def refresh(self):
         self.drain()
         now = time.time()
+        if self.canlog.rec and now - getattr(self, "_flush_t", 0) > 1.0:
+            self._flush_t = now
+            self.canlog.rec.flush()                      # keep the file current even with the log window closed
         if self.gw is not None and hasattr(self.gw, "kick"):
             self.gw.kick()                               # fail-safe heartbeat to the RP1210 TSC1 loop
 
@@ -1762,7 +2518,23 @@ class App(tk.Tk):
         self.sound_on = not self.sound_on
         self._sound_label()
 
+    def open_log(self):
+        if self.logwin is not None and self.logwin.winfo_exists():
+            self.logwin.deiconify()
+            self.logwin.lift()
+            return
+        self.logwin = CanLogWindow(self)
+        self.logwin.sync_rec()
+
+    def sync_log_button(self):
+        rec = self.canlog.rec is not None
+        self.btn_log.config(text="● RECORDING CAN LOG" if rec else "CAN LOG  ·  TRACE / FILTER / RECORD")
+        self.btn_log.recolor(CRIT if rec else PANEL2, "#ffffff" if rec else ACCENT)
+
     def on_close(self):
+        r = self.canlog.stop_rec()
+        if r:
+            self.logmsg(f"CAN log saved: {r.path}")
         self.snd.stop()
         self.disconnect()
         self.destroy()

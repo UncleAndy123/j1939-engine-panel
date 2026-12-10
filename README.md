@@ -32,6 +32,12 @@ Single Python file, Tkinter UI. `pyserial` is the only dependency (needed only f
   - Every new PGN and source address seen on the bus.
   - Gateway version, heartbeat and serial error counters.
   - A 5-second bus health report after connecting.
+- **CAN log** (**CAN LOG** button on the LOG panel)
+  - Live **trace** of every frame, received and sent, with PGN names, source/destination and data.
+  - **Summary** view: one row per ID with count, rate, period, last data and which bytes are changing.
+  - **Filters** by ID, PGN, SA and DA (values, ranges, `x` wildcards, `!` to exclude), RX/TX and 11/29-bit, plus a *changed data only* view. Right-click a row for quick filters.
+  - **Record to file** as CSV or `candump` log (opens in SavvyCAN, python-can and can-utils), optionally filtered. **Save buffer** writes the last 100,000 frames if you forgot to press record.
+  - **RAW CAN mode** (RP1210): every frame on the bus including 11-bit IDs and non-J1939 traffic, listen-only. **CH** selects the CAN channel on multi-channel adapters such as the INLINE 8.
 - **Two adapter backends**
   - **jCOM.J1939.USB** serial gateway — cross-platform.
   - **RP1210** — Cummins INLINE 6/7/8, Nexiq, and other RP1210 adapters (Windows only). Detected automatically from the installed drivers and listed in the port menu.
@@ -73,6 +79,17 @@ pip install -r requirements.txt --trusted-host pypi.org --trusted-host files.pyt
    - Move the slider and watch the response line and the torque mode.
 4. **READ HOURS & FUEL** claims an address and requests engine hours and total fuel used every 5 s.
 
+### CAN log
+
+Click **CAN LOG** (on the LOG panel) to open the log window. It runs alongside the dashboard and can stay open on a second screen.
+
+- **MODE** (in the header, before connecting): **J1939** shows J1939 messages; multi-packet messages arrive reassembled. **RAW CAN** (RP1210 adapters only) shows every frame on the bus, including 11-bit IDs and transport-protocol packets. Raw mode is listen-only: ARM and READ HOURS & FUEL are disabled.
+- **CH**: the CAN channel on multi-channel adapters. **Default** leaves the driver's choice. On the INLINE 8, channel 1 is the J1939 pair on the 9-pin (C/D).
+- **CAN** speed: 250, 500, 125 or 1000 kbps (jCOM: 250 or 500 only).
+- **Filters**: ID and PGN are hex; SA and DA are decimal (`0x` for hex). Separate terms with commas: `F004, FEE0-FEFF, !FECA`. ID wildcards: `xxFEF1xx` matches PGN FEF1 from any source. Press Enter or **APPLY**.
+- **● REC** starts recording; choose CSV or candump first. *Record filtered only* writes just the frames that pass the filter. Recording continues if you close the log window; the LOG panel button turns red while it runs.
+- **Changed data only** hides frames whose data is the same as the last one for that ID, which is useful for finding which message a switch or sensor changes.
+
 If the ECM ignores TSC1, try another source address (for example 39 / 0x27, 17 / 0x11, or 230 / 0xE6). Some calibrations only accept TSC1 from specific addresses.
 
 ## ⚠️ Safety
@@ -105,6 +122,7 @@ Currently tested on:
 | ECM ignores TSC1 | TSC1 not allowed from that source address in the calibration. Try other SAs |
 | RP1210: `Could not load ….dll` | Driver DLLs are 32-bit. Run the app with 32-bit Python |
 | RP1210: connect fails or `GATEWAY RP1210 (no data)` | Close INSITE or any other program using the adapter. Check the adapter is plugged in and the driver is installed |
+| RP1210 connects but `BUS 0 msg/s` | Multi-channel adapter on the wrong channel: set **CH** 1 or 2. Bus not J1939 (11-bit IDs): set **MODE** RAW CAN |
 | RP1210 adapter missing from the PORT menu | Install its driver, then click ⟳. Adapters are read from `C:\Windows\RP121032.ini` |
 
 ## How it works
